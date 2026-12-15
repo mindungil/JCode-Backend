@@ -67,12 +67,21 @@ spec:
           value: http/protobuf
         - name: OTEL_TRACES_EXPORTER
           value: otlp
+        # HTTP server/client duration histograms go to Prometheus through Alloy; their exemplars
+        # link latency panels to traces. JVM/runtime metrics stay with Micrometer (/actuator/prometheus).
         - name: OTEL_METRICS_EXPORTER
-          value: none
+          value: otlp
+        - name: OTEL_METRIC_EXPORT_INTERVAL
+          value: "30000"
+        - name: OTEL_INSTRUMENTATION_RUNTIME_TELEMETRY_ENABLED
+          value: "false"
         - name: OTEL_LOGS_EXPORTER
           value: none
         - name: OTEL_TRACES_SAMPLER
           value: parentbased_always_on
+        # The agent puts trace_id/span_id into the logback MDC; print them so Loki lines link to Tempo.
+        - name: LOGGING_PATTERN_CORRELATION
+          value: "[%X{trace_id:-},%X{span_id:-}] "
         - name: SPRING_PROFILES_ACTIVE
           value: prod
         - name: TZ
