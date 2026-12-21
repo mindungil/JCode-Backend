@@ -119,7 +119,8 @@ class RedirectController(
         }
         if (assignment != null) {
             val accessible = if (ownerStudent) {
-                workspaceAccessPolicy.isStudentAccessible(assignment)
+                // Closed assignments of a course workspace open read-only for their students.
+                workspaceAccessPolicy.isStudentLaunchable(assignment, targetMembership)
             } else {
                 assignment.lifecycleStatus == org.jbnu.jdevops.jcodeportallogin.entity.AssignmentLifecycleStatus.ACTIVE
             }
@@ -200,7 +201,9 @@ class RedirectController(
             if (inspectorMode) "INSPECTOR" else "OWNER",
             storedJcode.observedRevision,
             plan.mountHash,
-            expiresAt
+            expiresAt,
+            // Lets the router send schedule warnings only to students, whose IDE restarts.
+            targetMembership.role.name
         )
         val encodedUUID = URLEncoder.encode(uuid, StandardCharsets.UTF_8.toString()).replace("+", "%2B")
 

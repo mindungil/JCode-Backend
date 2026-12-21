@@ -20,6 +20,22 @@ spec:
           value: "2"
       imagePullSecrets:
       - name: watcher-harbor-registry-secret
+      # OpenTelemetry Java agent (zero-code tracing): copied into an emptyDir and loaded via JAVA_TOOL_OPTIONS.
+      # Traces go to Alloy (ns logging), which drops /actuator spans and forwards to Tempo (ns tracing).
+      initContainers:
+      - name: otel-agent
+        image: ghcr.io/open-telemetry/opentelemetry-operator/autoinstrumentation-java:2.34.0
+        imagePullPolicy: IfNotPresent
+        command: ["cp", "/javaagent.jar", "/otel-auto-instrumentation/javaagent.jar"]
+        resources:
+          requests:
+            cpu: 10m
+            memory: 32Mi
+          limits:
+            memory: 64Mi
+        volumeMounts:
+        - name: otel-agent
+          mountPath: /otel-auto-instrumentation
       containers:
       - name: jcode-backend
         image: harbor.jedutools.io/jdevops/jcode-backend:REPLACE_WITH_COMMIT_SHA
@@ -27,6 +43,45 @@ spec:
         ports:
         - containerPort: 8080
         env:
+        - name: OTEL_K8S_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: OTEL_K8S_POD_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: OTEL_K8S_NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: JAVA_TOOL_OPTIONS
+          value: "-javaagent:/otel-auto-instrumentation/javaagent.jar"
+        - name: OTEL_SERVICE_NAME
+          value: jcode-backend
+        - name: OTEL_RESOURCE_ATTRIBUTES
+          value: "service.namespace=jcode,deployment.environment.name=prod,k8s.namespace.name=$(OTEL_K8S_NAMESPACE),k8s.pod.name=$(OTEL_K8S_POD_NAME),k8s.node.name=$(OTEL_K8S_NODE_NAME)"
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: "http://alloy.logging.svc.cluster.local:4318"
+        - name: OTEL_EXPORTER_OTLP_PROTOCOL
+          value: http/protobuf
+        - name: OTEL_TRACES_EXPORTER
+          value: otlp
+        # HTTP server/client duration histograms go to Prometheus through Alloy; their exemplars
+        # link latency panels to traces. JVM/runtime metrics stay with Micrometer (/actuator/prometheus).
+        - name: OTEL_METRICS_EXPORTER
+          value: otlp
+        - name: OTEL_METRIC_EXPORT_INTERVAL
+          value: "30000"
+        - name: OTEL_INSTRUMENTATION_RUNTIME_TELEMETRY_ENABLED
+          value: "false"
+        - name: OTEL_LOGS_EXPORTER
+          value: none
+        - name: OTEL_TRACES_SAMPLER
+          value: parentbased_always_on
+        # The agent puts trace_id/span_id into the logback MDC; print them so Loki lines link to Tempo.
+        - name: LOGGING_PATTERN_CORRELATION
+          value: "[%X{trace_id:-},%X{span_id:-}] "
         - name: SPRING_PROFILES_ACTIVE
           value: prod
         - name: TZ
@@ -68,11 +123,17 @@ spec:
           limits:
             memory: 10Gi
         volumeMounts:
+        - name: otel-agent
+          mountPath: /otel-auto-instrumentation
+          readOnly: true
         - name: jcode-backend-tmp
           mountPath: /tmp
         - name: jcode-backend-logs
           mountPath: /logs
       volumes:
+      - name: otel-agent
+        emptyDir:
+          sizeLimit: 64Mi
       - name: jcode-backend-tmp
         emptyDir: {}
       - name: jcode-backend-logs

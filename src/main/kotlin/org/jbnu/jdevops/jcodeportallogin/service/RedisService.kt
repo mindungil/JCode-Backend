@@ -76,6 +76,14 @@ class RedisService(
         redisTemplate.delete("jcode:$jcodeId:route")
     }
 
+    // Read by the router notice stream of this JCode's open IDE pages.
+    fun storeRestartNotice(jcodeId: Long, noticeId: String, reason: PolicyChangeReason, at: Instant) {
+        val value = objectMapper.writeValueAsString(
+            mapOf("id" to noticeId, "reason" to reason.name, "at" to at.toEpochMilli())
+        )
+        redisTemplate.opsForValue().set(restartNoticeKey(jcodeId), value, 120, TimeUnit.SECONDS)
+    }
+
     // 이메일 & 강의코드 & 분반 → 일반·스냅샷 JCode URL을 함께 삭제
     fun deleteUserCourseAccess(email: String, infrastructureKey: String, courseClss: Int) {
         val baseKey = "user:$email:course:$infrastructureKey:$courseClss"
@@ -190,7 +198,8 @@ class RedisService(
         mode: String,
         revision: Long,
         mountHash: String,
-        expiresAt: Instant = Instant.now().plus(Duration.ofHours(6))
+        expiresAt: Instant = Instant.now().plus(Duration.ofHours(6)),
+        courseRole: String? = null
     ): String {
         // UUID 생성
         val id = UUID.randomUUID().toString()
@@ -214,7 +223,7 @@ class RedisService(
             "mountHash" to mountHash,
             "expiresAt" to expiresAt.epochSecond.toString(),
             "routeVersion" to "3"
-        )
+        ) + (courseRole?.let { mapOf("courseRole" to it) } ?: emptyMap())
         // Redis 해시에 여러 필드를 한 번에 저장
         redisTemplate.opsForHash<String, String>().putAll(key, userInfo)
 
@@ -236,6 +245,8 @@ class RedisService(
     }
 
     companion object {
+        fun restartNoticeKey(jcodeId: Long) = "jcode:notices:jcode:$jcodeId:restart"
+
         private fun tokenDigest(token: String): String = MessageDigest.getInstance("SHA-256")
             .digest(token.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }

@@ -13,16 +13,22 @@ import org.springframework.web.reactive.function.client.WebClient
 import java.time.Duration
 import java.time.LocalDateTime
 
-private class WorkspaceProvisioningPendingException : RuntimeException()
+/** Not done yet; poll again after [delaySeconds]. Does not count as a failed attempt. */
+private class WorkspaceProvisioningPendingException(val delaySeconds: Long = 3) : RuntimeException()
 
 @Component
 class WorkspaceReconciler(
     private val operationStore: WorkspaceOperationStore,
     private val workspaceAccessPolicy: WorkspaceAccessPolicy,
     private val generatorContractVerifier: GeneratorContractVerifier,
+    private val closedAssignmentAccess: ClosedAssignmentAccess,
     @Qualifier("generatorWorkspaceWebClient") private val generator: WebClient,
     @Value("\${workspace.lifecycle.batch-size:20}") private val batchSize: Int,
-    @Value("\${workspace.lifecycle.request-timeout-seconds:90}") private val timeoutSeconds: Long
+    @Value("\${workspace.lifecycle.request-timeout-seconds:90}") private val timeoutSeconds: Long,
+    private val redisService: RedisService? = null,
+    // Protocol 2: the Generator runs archive/final/restore/withdrawal copies as queued
+    // Kubernetes Jobs and answers at once. false falls back to inline batches (protocol 1).
+    @Value("\${workspace.lifecycle.job-queue-enabled:true}") private val jobQueueEnabled: Boolean = true
 ) {
     private val logger = LoggerFactory.getLogger(javaClass)
     private val skipped = mapOf("_skipStateUpdate" to true)
@@ -38,8 +44,8 @@ class WorkspaceReconciler(
             try {
                 val result = execute(operation)
                 operationStore.markSucceeded(operation, result)
-            } catch (_: WorkspaceProvisioningPendingException) {
-                operationStore.defer(operation)
+            } catch (pending: WorkspaceProvisioningPendingException) {
+                operationStore.defer(operation, pending.delaySeconds)
             } catch (error: Exception) {
                 logger.error(
                     "Workspace reconcile failed: target={}/{}, action={}, attempt={}",
@@ -177,7 +183,8 @@ class WorkspaceReconciler(
                     "retention_days" to assignment.archiveRetentionDays,
                     "deployments" to jcodes.map { it.first },
                     "services" to jcodes.map { it.second }
-                )
+                ),
+                queuedProtocol()
                 )
             }
             WorkspaceOperationAction.ARCHIVE_FINAL_SUBMISSION -> {
@@ -216,9 +223,12 @@ class WorkspaceReconciler(
                     "display_name" to assignment.name,
                     "finalization_generation" to assignment.finalizationGeneration,
                     "retention_days" to assignment.archiveRetentionDays,
+                    // Closed assignments remain listed (read-only) in course workspaces.
+                    "retain_workspace_descriptors" to closedAssignmentAccess.readOnlyEnabled(LocalDateTime.now()),
                     "deployments" to jcodes.map { it.first },
                     "services" to jcodes.map { it.second }
-                )
+                ),
+                queuedProtocol()
                 )
             }
             WorkspaceOperationAction.RESTORE_ASSIGNMENT -> {
@@ -247,7 +257,8 @@ class WorkspaceReconciler(
                     "starter_artifact_key" to starter?.artifactKey,
                     "starter_checksum" to starter?.checksum,
                     "starter_overwrite_policy" to (starter?.overwritePolicy?.name ?: "PRESERVE_EXISTING")
-                )
+                ),
+                queuedProtocol()
                 )
             }
             else -> throw IllegalStateException("과제 대상에 잘못된 작업입니다: ${operation.action}")
@@ -294,11 +305,8 @@ class WorkspaceReconciler(
             WorkspaceOperationAction.DELETE_MEMBERSHIP -> if (membership.lifecycleStatus in setOf(
                 MembershipStatus.DELETE_PENDING,
                 MembershipStatus.DELETE_FAILED
-            )) post(
-                "/api/workspace/students/archive",
-                "workspace:write",
-                operation.idempotencyKey,
-                mapOf(
+            )) {
+                val body = mapOf(
                     "course_id" to course.id,
                     "namespace" to namespace,
                     "student_num" to membership.user.studentNum.toString(),
@@ -307,7 +315,13 @@ class WorkspaceReconciler(
                     "retention_days" to 90,
                     "archive_key" to operation.idempotencyKey
                 )
-            ) else skipped
+                // The inline (protocol 1) answer has no completion flag; only the queued path polls.
+                if (jobQueueEnabled) {
+                    postBatch("/api/workspace/students/archive", "workspace:write", operation.idempotencyKey, body, "2")
+                } else {
+                    post("/api/workspace/students/archive", "workspace:write", operation.idempotencyKey, body)
+                }
+            } else skipped
             else -> throw IllegalStateException("가입 대상에 잘못된 작업입니다: ${operation.action}")
         }
     }
@@ -389,6 +403,9 @@ class WorkspaceReconciler(
                     superseded
                 } else {
                     val plan = workspaceAccessPolicy.plan(jcode)
+                    // A policy bump keeps the route of a workspace whose mounts do not
+                    // change; revoke it only now, after the restart notice period.
+                    if (plan.mountHash != jcode.observedMountHash) redisService?.deleteJcodeRoute(jcode.id)
                     post(
                         "/api/jcode",
                         "jcode:write",
@@ -464,6 +481,14 @@ class WorkspaceReconciler(
         namespace: String,
         plan: WorkspaceAccessPlan
     ): Map<String, Any?> {
+        if (plan.assignments.any { it.readOnly } &&
+            !generatorContractVerifier.supports(ScheduledClosedAssignmentAccess.GENERATOR_FEATURE)
+        ) {
+            // An older Generator would reject the read-only labels. Wait instead of
+            // failing, so a premature activation never exhausts retries or deletes JCodes.
+            logger.warn("Generator lacks read-only assignment mounts; deferring JCode {}", jcode.id)
+            throw WorkspaceProvisioningPendingException()
+        }
         val course = jcode.course
         return mapOf(
             "course_id" to course.id,
@@ -489,7 +514,8 @@ class WorkspaceReconciler(
             "use_snapshot" to jcode.snapshot,
             "hw_count" to course.hwCount,
             "prac_count" to if (course.pracEnabled) course.pracCount else 0,
-            "assignment_dirs" to plan.assignments.map { it.workspaceKey },
+            "assignment_dirs" to plan.assignments.filterNot { it.readOnly }.map { it.workspaceKey },
+            "read_only_assignment_dirs" to plan.assignments.filter { it.readOnly }.map { it.workspaceKey },
             "assignment_labels" to plan.assignments.associate { it.workspaceKey to it.displayName },
             "policy_revision" to plan.revision,
             "mount_hash" to plan.mountHash,
@@ -511,18 +537,21 @@ class WorkspaceReconciler(
             .timeout(Duration.ofSeconds(timeoutSeconds))
             .block()
 
+    private fun queuedProtocol() = if (jobQueueEnabled) "2" else "1"
+
     private fun postBatch(
         uri: String,
         scope: String,
         idempotencyKey: String,
-        body: Map<String, Any?>
+        body: Map<String, Any?>,
+        protocol: String = "1"
     ): Map<*, *>? {
         val result = generator.post()
             .also { generatorContractVerifier.requireCompatible() }
             .uri(uri)
             .attribute(GENERATOR_SCOPE_ATTRIBUTE, scope)
             .header("Idempotency-Key", idempotencyKey)
-            .header("X-Workspace-Batch-Protocol", "1")
+            .header("X-Workspace-Batch-Protocol", protocol)
             .contentType(MediaType.APPLICATION_JSON)
             .bodyValue(body)
             .retrieve()
@@ -530,7 +559,11 @@ class WorkspaceReconciler(
             .timeout(Duration.ofSeconds(timeoutSeconds))
             .block()
             ?: throw IllegalStateException("Generator batch 응답이 없습니다.")
-        if (result["completed"] != true) throw WorkspaceProvisioningPendingException()
+        if (result["completed"] != true) {
+            // Queued Jobs say when to look again (30 s queued, 15 s running); batches continue in 3 s.
+            val retryAfter = (result["retry_after_seconds"] as? Number)?.toLong()?.coerceIn(1, 300) ?: 3
+            throw WorkspaceProvisioningPendingException(retryAfter)
+        }
         return result
     }
 
