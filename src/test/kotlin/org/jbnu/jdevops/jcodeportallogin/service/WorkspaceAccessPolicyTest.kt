@@ -39,7 +39,7 @@ class WorkspaceAccessPolicyTest {
     }
 
     @Test
-    fun `renaming assignment changes descriptor fingerprint before redirect`() {
+    fun `renaming assignment keeps the mount hash and updates the display name`() {
         val jcode = jcode(RoleType.STUDENT)
         val original = assignment(jcode.course, 1, now.minusHours(1), now.plusHours(1), "Sorting")
         `when`(assignments.findByCourseId(jcode.course.id)).thenReturn(listOf(original))
@@ -48,7 +48,8 @@ class WorkspaceAccessPolicyTest {
         `when`(assignments.findByCourseId(jcode.course.id)).thenReturn(listOf(renamed))
 
         val renamedPlan = policy.plan(jcode, now)
-        org.junit.jupiter.api.Assertions.assertNotEquals(first, renamedPlan.mountHash)
+        // Assignment labels are updated in place and must not invalidate an access grant.
+        assertEquals(first, renamedPlan.mountHash)
         assertEquals("Stable sorting", renamedPlan.assignments.single().displayName)
     }
 
