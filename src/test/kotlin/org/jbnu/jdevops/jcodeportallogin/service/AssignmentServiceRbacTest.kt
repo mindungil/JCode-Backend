@@ -148,7 +148,8 @@ class AssignmentServiceRbacTest {
         assertEquals("new title", result.assignmentName)
         assertEquals("old-dir", result.dirName)
         assert(result.updatedAt != assignment.updatedAt.toString())
-        verify(workspacePolicyRevisionService).bump(course.id, PolicyChangeReason.ASSIGNMENT_UPDATED)
+        // Only access-window changes bump the policy revision; a new title does not restart workspaces.
+        verify(workspacePolicyRevisionService, never()).bump(course.id, PolicyChangeReason.ASSIGNMENT_UPDATED)
     }
 
 
