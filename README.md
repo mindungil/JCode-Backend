@@ -105,36 +105,7 @@
 
 #### (3) Kubernetes로 배포
 
-1. **ConfigMap/Secret 생성**  
-   - `k8s/jcode-val-ex.yaml` 파일을 참고해 ConfigMap/Secret을 생성 (민감 정보는 Secret에만!)
-   - 예시:
-     ```bash
-     kubectl apply -f k8s/jcode-val-ex.yaml
-     ```
-2. **Backend 배포**
-   - `k8s/jcode-backend.yaml`로 배포
-     ```bash
-     kubectl apply -f k8s/jcode-backend.yaml
-     ```
-3. **Ingress 설정** (Nginx Ingress 사용 시)
-    - `k8s/jcode-backend-ingress-ex.yaml` 파일에서 host(도메인), tls-secret 설정 후 배포
-    - 예시:
-      ```bash
-      # tls 설정 시 생성
-      # 도메인이 없거나 tls 설정 안할 시 파일에서 tls 섹션 제거
-      kubectl create secret tls {tls-secert} -n watcher \
-        --cert={pem 경로} \
-        --key={key 경로}
-      
-      kubectl apply -f k8s/jcode-backend-ingress-ex.yaml
-      ```
-4. **HPA(오토스케일러) 적용 (선택)**
-   - 부하 분산이 필요할 경우 `k8s/jcode-backend-hpa.yaml` 적용
-     ```bash
-     kubectl apply -f k8s/jcode-backend-hpa.yaml
-     ```
-
-> **순서:** `jcode-val-ex.yaml` → `jcode-backend.yaml` → (옵션) `jcode-backend-hpa.yaml`
+운영 매니페스트(Deployment, ConfigMap, HPA, NetworkPolicy)는 jcode-infra 저장소의 `gitops/jcode/backend.yaml`에 있고 Argo CD가 적용합니다. 이 저장소의 `main`에 변경이 들어가면 `Publish images` 워크플로가 이미지를 Harbor에 올리고 jcode-infra에 digest 변경 PR을 엽니다. 그 PR을 병합하고 Argo CD에서 jcode 앱을 동기화하면 배포됩니다. Secret 값은 클러스터에만 둡니다.
 
 --
 
