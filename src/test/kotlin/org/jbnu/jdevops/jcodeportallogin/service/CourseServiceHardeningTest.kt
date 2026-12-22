@@ -181,7 +181,8 @@ class CourseServiceHardeningTest {
 
         assertEquals(CourseEnvironmentProfile.LAB, result.environmentProfile)
         assertEquals(true, result.useVnc)
-        assertEquals(true, result.useJupyter)
+        // LAB is the IDE plus VNC; only CUSTOM images provide Jupyter (RELEASE-v2.0.1-notes.md).
+        assertEquals(false, result.useJupyter)
         assertEquals(org.jbnu.jdevops.jcodeportallogin.entity.WorkspaceResourceProfile.STANDARD, result.resourceProfile)
     }
 
