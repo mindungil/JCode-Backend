@@ -2,6 +2,7 @@ package org.jbnu.jdevops.jcodeportallogin.service
 
 import org.jbnu.jdevops.jcodeportallogin.dto.course.CourseDto
 import org.jbnu.jdevops.jcodeportallogin.entity.Course
+import org.jbnu.jdevops.jcodeportallogin.exception.PublicApiException
 import org.jbnu.jdevops.jcodeportallogin.entity.CourseInfrastructureAction
 import org.jbnu.jdevops.jcodeportallogin.entity.CourseStatus
 import org.jbnu.jdevops.jcodeportallogin.entity.Assignment
@@ -47,6 +48,7 @@ class CourseServiceHardeningTest {
     private val jCodeRepository = mock(org.jbnu.jdevops.jcodeportallogin.repo.JCodeRepository::class.java)
     private val workspaceOperationStore = mock(WorkspaceOperationStore::class.java)
     private val redisService = mock(RedisService::class.java)
+    private val requestId = "course-request-0001"
     private val service = CourseService(
         userCoursesRepository,
         assignmentRepository,
@@ -78,6 +80,17 @@ class CourseServiceHardeningTest {
     }
 
     @Test
+    fun `course creation requires a creation request id`() {
+        val error = assertThrows<PublicApiException> {
+            service.createCourse(dto(clss = 1, vnc = false), "professor@example.com", null)
+        }
+
+        assertEquals(HttpStatus.BAD_REQUEST, error.status)
+        assertEquals("CREATION_REQUEST_ID_REQUIRED", error.errorCode)
+        verify(courseRepository, never()).save(org.mockito.ArgumentMatchers.any(Course::class.java))
+    }
+
+    @Test
     fun `course creator is registered as course professor`() {
         val creator = User(id = 7, email = "professor@example.com", role = RoleType.PROFESSOR)
             .also { it.name = "Authenticated Professor" }
@@ -86,11 +99,12 @@ class CourseServiceHardeningTest {
         `when`(courseRepository.save(org.mockito.ArgumentMatchers.any(Course::class.java))).thenAnswer {
             (it.arguments[0] as Course).copy(id = 44)
         }
-        `when`(userRepository.findByEmail(creator.email)).thenReturn(creator)
+        `when`(userRepository.findByEmailForUpdate(creator.email)).thenReturn(creator)
 
         val result = service.createCourse(
             dto(clss = 1, vnc = false).copy(professor = "Spoofed Professor"),
-            creator.email
+            creator.email,
+            requestId
         )
 
         val saved = ArgumentCaptor.forClass(Course::class.java)
@@ -116,9 +130,9 @@ class CourseServiceHardeningTest {
         `when`(courseRepository.save(org.mockito.ArgumentMatchers.any(Course::class.java))).thenAnswer {
             (it.arguments[0] as Course).copy(id = 46)
         }
-        `when`(userRepository.findByEmail(admin.email)).thenReturn(admin)
+        `when`(userRepository.findByEmailForUpdate(admin.email)).thenReturn(admin)
 
-        service.createCourse(dto(clss = 1, vnc = false), admin.email)
+        service.createCourse(dto(clss = 1, vnc = false), admin.email, requestId)
 
         verify(userCoursesRepository, never()).save(org.mockito.ArgumentMatchers.any(UserCourses::class.java))
         verify(infrastructureOperationStore).enqueue(46, CourseInfrastructureAction.PROVISION_NAMESPACE)
@@ -127,10 +141,10 @@ class CourseServiceHardeningTest {
     @Test
     fun `student cannot create a course through the service`() {
         val student = User(id = 8, email = "student@example.com", role = RoleType.STUDENT, studentNum = 20260001)
-        `when`(userRepository.findByEmail(student.email)).thenReturn(student)
+        `when`(userRepository.findByEmailForUpdate(student.email)).thenReturn(student)
 
         val error = assertThrows<ResponseStatusException> {
-            service.createCourse(dto(clss = 1, vnc = false), student.email)
+            service.createCourse(dto(clss = 1, vnc = false), student.email, requestId)
         }
 
         assertEquals(HttpStatus.FORBIDDEN, error.statusCode)
@@ -141,11 +155,11 @@ class CourseServiceHardeningTest {
     fun `infrastructure identity allocation failure is rejected before persistence`() {
         val creator = User(id = 7, email = "professor@example.com", role = RoleType.PROFESSOR)
             .also { it.name = "Professor" }
-        `when`(userRepository.findByEmail(creator.email)).thenReturn(creator)
+        `when`(userRepository.findByEmailForUpdate(creator.email)).thenReturn(creator)
         `when`(courseRepository.existsByNamespaceKey(anyString())).thenReturn(true)
 
         val error = assertThrows<ResponseStatusException> {
-            service.createCourse(dto(clss = 1, vnc = false), creator.email)
+            service.createCourse(dto(clss = 1, vnc = false), creator.email, requestId)
         }
 
         assertEquals(HttpStatus.SERVICE_UNAVAILABLE, error.statusCode)
@@ -158,12 +172,12 @@ class CourseServiceHardeningTest {
             .also { it.name = "Professor" }
         `when`(courseKeyUtil.generateCourseEnrollmentCode(anyString(), eq(1), eq(10))).thenReturn("raw-key")
         `when`(passwordEncoder.encode("raw-key")).thenReturn("encoded-key")
-        `when`(userRepository.findByEmail(creator.email)).thenReturn(creator)
+        `when`(userRepository.findByEmailForUpdate(creator.email)).thenReturn(creator)
         `when`(courseRepository.save(org.mockito.ArgumentMatchers.any(Course::class.java))).thenAnswer {
             (it.arguments[0] as Course).copy(id = 45)
         }
 
-        val result = service.createCourse(dto(clss = 1, vnc = true), creator.email)
+        val result = service.createCourse(dto(clss = 1, vnc = true), creator.email, requestId)
 
         assertEquals(CourseEnvironmentProfile.LAB, result.environmentProfile)
         assertEquals(true, result.useVnc)
@@ -184,7 +198,7 @@ class CourseServiceHardeningTest {
         )
 
         val error = assertThrows<ResponseStatusException> {
-            service.createCourse(request, "professor@example.com")
+            service.createCourse(request, "professor@example.com", requestId)
         }
 
         assertEquals(HttpStatus.BAD_REQUEST, error.statusCode)
@@ -219,12 +233,12 @@ class CourseServiceHardeningTest {
         )
         `when`(courseKeyUtil.generateCourseEnrollmentCode(anyString(), eq(1), eq(10))).thenReturn("raw-key")
         `when`(passwordEncoder.encode("raw-key")).thenReturn("encoded-key")
-        `when`(userRepository.findByEmail(creator.email)).thenReturn(creator)
+        `when`(userRepository.findByEmailForUpdate(creator.email)).thenReturn(creator)
         `when`(courseRepository.save(org.mockito.ArgumentMatchers.any(Course::class.java))).thenAnswer {
             (it.arguments[0] as Course).copy(id = 46)
         }
 
-        val result = configuredService.createCourse(request, creator.email)
+        val result = configuredService.createCourse(request, creator.email, requestId)
 
         assertEquals("registry.internal:5443/jdevops/custom:build-0123456789abcdef", result.baseImage)
     }
